@@ -1,4 +1,4 @@
-name: Control Lab Session
+Name: Control Lab Session
 
 on:
   workflow_dispatch:
@@ -17,7 +17,6 @@ jobs:
     timeout-minutes: 360
     env:
       DASHBOARD_TOKEN: ${{ secrets.DASHBOARD_TOKEN }}
-      CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
       TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
       TAILSCALE_EXIT_NODE: ${{ secrets.TAILSCALE_EXIT_NODE }}
       TAILSCALE_SOCKS5_PROXY: socks5://127.0.0.1:1055
@@ -28,16 +27,12 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Validate required secrets and routing configuration
+      - name: Validate dashboard and optional Tailscale secrets
         shell: bash
         run: |
           set -euo pipefail
           if [[ -z "$DASHBOARD_TOKEN" ]]; then
             echo "Missing repository secret: DASHBOARD_TOKEN" >&2
-            exit 1
-          fi
-          if [[ -z "$CLOUDFLARE_TUNNEL_TOKEN" ]]; then
-            echo "Missing repository secret: CLOUDFLARE_TUNNEL_TOKEN" >&2
             exit 1
           fi
           python - <<'PY'
@@ -88,7 +83,7 @@ jobs:
             --accept-dns=false
           sudo tailscale status
 
-      - name: Install and start Cloudflare Tunnel
+      - name: Install cloudflared
         shell: bash
         run: |
           set -euo pipefail
@@ -96,14 +91,30 @@ jobs:
             https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
             -o /tmp/cloudflared
           sudo install -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared
-          nohup cloudflared tunnel --no-autoupdate run --token "$CLOUDFLARE_TUNNEL_TOKEN" \
-            > /tmp/control-lab-cloudflared.log 2>&1 < /dev/null &
-          echo $! > /tmp/control-lab-cloudflared.pid
-          sleep 3
-          if ! kill -0 "$(cat /tmp/control-lab-cloudflared.pid)" 2>/dev/null; then
-            cat /tmp/control-lab-cloudflared.log
-            exit 1
-          fi
+          cloudflared --version
 
-      - name: Start Control Lab
-        run: uvicorn app.main:app --host 127.0.0.1 --port 8000
+      - name: Start Control Lab in background
+        shell: bash
+        run: |
+          set -euo pipefail
+          nohup uvicorn app.main:app --host 127.0.0.1 --port 8000 \
+            > /tmp/control-lab.log 2>&1 < /dev/null &
+          echo $! > /tmp/control-lab.pid
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:8000/api/health >/dev/null; then
+              echo "Control Lab is ready on port 8000."
+              exit 0
+            fi
+            sleep 2
+          done
+          cat /tmp/control-lab.log
+          echo "Control Lab did not become ready." >&2
+          exit 1
+
+      - name: Start temporary random Cloudflare Quick Tunnel
+        shell: bash
+        run: |
+          set -o pipefail
+          echo "Starting a temporary trycloudflare.com address. No Cloudflare account or tunnel token is needed."
+          echo "The public URL will appear in the cloudflared output below."
+          cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8000 2>&1 | tee /tmp/control-lab-cloudflared.log
