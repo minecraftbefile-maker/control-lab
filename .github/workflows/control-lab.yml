@@ -39,8 +39,10 @@ jobs:
           import json, os, sys
           with open('config/sites.json', encoding='utf-8') as f:
               config = json.load(f)
-          needs_tailscale = any(site.get('enabled', True) and site.get('tailscale', False)
-                                for site in config.get('sites', []))
+          needs_tailscale = any(
+              site.get('enabled', True) and site.get('tailscale', False)
+              for site in config.get('sites', [])
+          )
           if needs_tailscale and not os.environ.get('TAILSCALE_AUTHKEY'):
               sys.exit('A site has tailscale=true, but TAILSCALE_AUTHKEY is missing.')
           if needs_tailscale and not os.environ.get('TAILSCALE_EXIT_NODE'):
@@ -67,25 +69,24 @@ jobs:
             echo "Tailscale is not configured; continuing with direct networking for all sites."
             exit 0
           fi
-          nohup bash -c '
-            set -euo pipefail
-            curl -fsSL https://tailscale.com/install.sh | sh
-            sudo tailscaled \
-              --tun=userspace-networking \
-              --socks5-server=127.0.0.1:1055 \
-              --state=/tmp/control-lab-tailscale.state \
-              > /tmp/control-lab-tailscaled.log 2>&1 &
-            for attempt in $(seq 1 30); do
-              if sudo tailscale status >/dev/null 2>&1; then break; fi
-              sleep 1
-            done
-            sudo tailscale up \
-              --authkey="$TAILSCALE_AUTHKEY" \
-              --exit-node="$TAILSCALE_EXIT_NODE" \
-              --accept-dns=false
-            sudo tailscale status
-          ' > /tmp/control-lab-tailscale-setup.log 2>&1 < /dev/null &
-          echo "Tailscale setup started in background (PID $!). Logs: /tmp/control-lab-tailscale-setup.log"
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo tailscaled \
+            --tun=userspace-networking \
+            --socks5-server=127.0.0.1:1055 \
+            --state=/tmp/control-lab-tailscale.state \
+            > /tmp/control-lab-tailscaled.log 2>&1 < /dev/null &
+          for attempt in $(seq 1 30); do
+            if sudo tailscale status >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          nohup sudo tailscale up \
+            --authkey="$TAILSCALE_AUTHKEY" \
+            --exit-node="$TAILSCALE_EXIT_NODE" \
+            --accept-dns=false \
+            > /tmp/control-lab-tailscale-up.log 2>&1 < /dev/null &
+          echo "Tailscale started in background. Check /tmp/control-lab-tailscale-up.log if needed."
 
       - name: Install cloudflared
         shell: bash
@@ -119,6 +120,6 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          echo "Starting a temporary trycloudflare.com address. No Cloudflare account or tunnel token is needed."
-          echo "The public URL will appear in the cloudflared output below."
-          cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8000 2>&1 | tee /tmp/control-lab-cloudflared.log
+          echo "Starting Cloudflare Quick Tunnel to http://127.0.0.1:8000 ..."
+          cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8000 2>&1 | tee /tmp/control-lab-cloudflared.log | grep --line-buffered -E "trycloudflare\.com|Registered tunnel connection|ERR|failed" || true
+          cat /tmp/control-lab-cloudflared.log
