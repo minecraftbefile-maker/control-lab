@@ -13,7 +13,7 @@ concurrency:
 jobs:
   control-lab:
     name: Run Control Lab (up to 6 hours)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
       DASHBOARD_TOKEN: ${{ secrets.DASHBOARD_TOKEN }}
