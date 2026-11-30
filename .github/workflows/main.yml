@@ -1,0 +1,933 @@
+name: Control Lab
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: control-lab
+  cancel-in-progress: false
+
+jobs:
+  control-lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    env:
+      DASHBOARD_TOKEN: ${{ secrets.DASHBOARD_TOKEN }}
+      TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+      TAILSCALE_EXIT_NODE: ${{ secrets.TAILSCALE_EXIT_NODE }}
+
+    steps:
+      - name: Require DASHBOARD_TOKEN
+        run: |
+          if [ -z "$DASHBOARD_TOKEN" ]; then
+            echo "::error::DASHBOARD_TOKEN secret is required. Refusing to launch an unprotected dashboard."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates jq
+
+      - name: Install Python dependencies and Playwright Chromium
+        run: |
+          python -m pip install --upgrade pip
+          pip install fastapi uvicorn pydantic playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Install cloudflared
+        run: |
+          sudo curl -fL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+            -o /usr/local/bin/cloudflared
+          sudo chmod +x /usr/local/bin/cloudflared
+          cloudflared --version
+
+      - name: Connect Tailscale (optional)
+        if: env.TAILSCALE_AUTHKEY != ''
+        run: |
+          set -euo pipefail
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo tailscaled --tun=tailscale0 > /tmp/tailscaled.log 2>&1 &
+          for i in $(seq 1 30); do
+            if sudo tailscale status > /dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          if [ -n "${TAILSCALE_EXIT_NODE:-}" ]; then
+            sudo tailscale up \
+              --authkey="$TAILSCALE_AUTHKEY" \
+              --hostname="control-lab-${GITHUB_RUN_ID}" \
+              --exit-node="$TAILSCALE_EXIT_NODE" \
+              --exit-node-allow-lan-access=true
+          else
+            sudo tailscale up \
+              --authkey="$TAILSCALE_AUTHKEY" \
+              --hostname="control-lab-${GITHUB_RUN_ID}"
+          fi
+          sudo tailscale status
+
+      - name: Set Tailscale connection flag
+        id: ts_flag
+        run: |
+          if [ -n "${TAILSCALE_AUTHKEY:-}" ]; then
+            echo "connected=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "connected=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate application files
+        run: |
+          mkdir -p static
+
+          cat > app.py <<'PY'
+import asyncio
+import logging
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Optional
+from urllib.parse import urlparse
+
+from fastapi import FastAPI, Depends, HTTPException, Response, status
+from fastapi.responses import HTMLResponse
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from pydantic import BaseModel
+from playwright.async_api import async_playwright, Browser, BrowserContext, Page
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("control-lab")
+
+DASHBOARD_TOKEN = os.environ.get("DASHBOARD_TOKEN", "").strip()
+if not DASHBOARD_TOKEN:
+    raise RuntimeError("DASHBOARD_TOKEN environment variable is required")
+
+TAILSCALE_CONNECTED = os.environ.get("TAILSCALE_CONNECTED", "false").lower() == "true"
+DEFAULT_BROWSER_COUNT = int(os.environ.get("BROWSER_COUNT", "10"))
+DEFAULT_DOMAIN = os.environ.get("DEFAULT_DOMAIN", "https://agentcode.freesrv.com")
+
+security = HTTPBearer(auto_error=False)
+
+
+async def verify_token(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)):
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
+    if credentials.credentials != DASHBOARD_TOKEN:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
+    return credentials.credentials
+
+
+class NavigateRequest(BaseModel):
+    url: str
+
+
+class PointerRequest(BaseModel):
+    action: str
+    x: float = 0
+    y: float = 0
+
+
+class DomainCreate(BaseModel):
+    name: str
+    url: str
+    tailscale: bool = False
+
+
+class MacroConfig(BaseModel):
+    enabled: bool
+    source: Optional[int] = None
+    targets: list[int] = []
+
+
+class BrowserSession:
+    def __init__(self, sid: int):
+        self.sid = sid
+        self.context: Optional[BrowserContext] = None
+        self.page: Optional[Page] = None
+        self.status = "stopped"
+        self.url = "about:blank"
+        self.last_error: Optional[str] = None
+
+
+class BrowserManager:
+    def __init__(self):
+        self.playwright = None
+        self.browser: Optional[Browser] = None
+        self.sessions: dict[int, BrowserSession] = {}
+        self.domains: list[dict] = [
+            {"id": "default", "name": "Default", "url": DEFAULT_DOMAIN, "tailscale": False}
+        ]
+        self.macro = {"enabled": False, "source": None, "targets": []}
+        self.lock = asyncio.Lock()
+        self.default_count = DEFAULT_BROWSER_COUNT
+
+    async def start(self):
+        self.playwright = await async_playwright().start()
+        self.browser = await self.playwright.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+        )
+        for i in range(self.default_count):
+            await self.start_browser(i)
+        logger.info("Browser manager started with %d sessions", self.default_count)
+
+    async def stop(self):
+        for sid in list(self.sessions.keys()):
+            await self.stop_browser(sid)
+        if self.browser:
+            await self.browser.close()
+        if self.playwright:
+            await self.playwright.stop()
+        logger.info("Browser manager stopped")
+
+    async def start_browser(self, sid: int):
+        async with self.lock:
+            if sid in self.sessions and self.sessions[sid].status == "running":
+                return
+            try:
+                context = await self.browser.new_context(
+                    viewport={"width": 1280, "height": 720},
+                    user_agent=(
+                        "Mozilla/5.0 (X11; Linux x86_64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/120.0 Safari/537.36"
+                    ),
+                )
+                page = await context.new_page()
+                sess = BrowserSession(sid)
+                sess.context = context
+                sess.page = page
+                sess.status = "running"
+                self.sessions[sid] = sess
+            except Exception as e:
+                sess = self.sessions.get(sid) or BrowserSession(sid)
+                sess.status = "error"
+                sess.last_error = str(e)
+                self.sessions[sid] = sess
+                logger.exception("Failed to start browser %s", sid)
+
+    async def stop_browser(self, sid: int):
+        async with self.lock:
+            sess = self.sessions.get(sid)
+            if not sess:
+                return
+            try:
+                if sess.context:
+                    await sess.context.close()
+            except Exception:
+                pass
+            sess.context = None
+            sess.page = None
+            sess.status = "stopped"
+            sess.url = "about:blank"
+
+    def validate_url(self, url: str) -> str:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            raise HTTPException(400, "Only http and https schemes are allowed")
+        host = parsed.hostname
+        if not host:
+            raise HTTPException(400, "URL must include a hostname")
+        allowed = False
+        for d in self.domains:
+            dhost = urlparse(d["url"]).hostname
+            if not dhost:
+                continue
+            if host == dhost or host.endswith("." + dhost):
+                if d.get("tailscale") and not TAILSCALE_CONNECTED:
+                    raise HTTPException(
+                        400,
+                        f"Domain '{d['name']}' requires Tailscale, but Tailscale is not connected",
+                    )
+                allowed = True
+                break
+        if not allowed:
+            raise HTTPException(400, "Destination domain is not allowed. Add it in the Domain Manager first.")
+        return url
+
+    async def navigate(self, sid: int, url: str):
+        sess = self.sessions.get(sid)
+        if not sess or sess.status != "running" or not sess.page:
+            raise HTTPException(404, f"Browser {sid} is not running")
+        url = self.validate_url(url)
+        try:
+            await sess.page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            sess.url = sess.page.url
+        except Exception as e:
+            sess.last_error = str(e)
+            raise HTTPException(502, f"Navigation failed: {e}")
+
+        if self.macro["enabled"] and self.macro["source"] == sid:
+            for tid in self.macro["targets"]:
+                if tid == sid:
+                    continue
+                target = self.sessions.get(tid)
+                if target and target.status == "running" and target.page:
+                    try:
+                        await target.page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                        target.url = target.page.url
+                    except Exception:
+                        pass
+
+        return {"url": sess.url, "title": await sess.page.title()}
+
+    async def pointer(self, sid: int, action: str, x: float, y: float):
+        sess = self.sessions.get(sid)
+        if not sess or sess.status != "running" or not sess.page:
+            raise HTTPException(404, f"Browser {sid} is not running")
+        if action not in ("move", "click", "down", "up"):
+            raise HTTPException(400, "Invalid pointer action")
+
+        page = sess.page
+        try:
+            if action == "move":
+                await page.mouse.move(x, y)
+            elif action == "click":
+                await page.mouse.click(x, y)
+            elif action == "down":
+                await page.mouse.down()
+            elif action == "up":
+                await page.mouse.up()
+        except Exception as e:
+            raise HTTPException(502, f"Pointer action failed: {e}")
+
+        if self.macro["enabled"] and self.macro["source"] == sid:
+            for tid in self.macro["targets"]:
+                if tid == sid:
+                    continue
+                target = self.sessions.get(tid)
+                if target and target.status == "running" and target.page:
+                    tp = target.page
+                    try:
+                        if action == "move":
+                            await tp.mouse.move(x, y)
+                        elif action == "click":
+                            await tp.mouse.click(x, y)
+                        elif action == "down":
+                            await tp.mouse.down()
+                        elif action == "up":
+                            await tp.mouse.up()
+                    except Exception:
+                        pass
+
+        return {"ok": True}
+
+    async def screenshot(self, sid: int) -> bytes:
+        sess = self.sessions.get(sid)
+        if not sess or sess.status != "running" or not sess.page:
+            raise HTTPException(404, f"Browser {sid} is not running")
+        return await sess.page.screenshot(type="png", full_page=False)
+
+
+manager = BrowserManager()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await manager.start()
+    yield
+    await manager.stop()
+
+
+app = FastAPI(title="Control Lab", lifespan=lifespan, docs_url=None, redoc_url=None)
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    path = Path("static/index.html")
+    if not path.exists():
+        return HTMLResponse("<h1>Dashboard missing</h1>", status_code=500)
+    return HTMLResponse(path.read_text())
+
+
+@app.get("/api/health")
+async def health():
+    return {
+        "status": "ok",
+        "tailscale": TAILSCALE_CONNECTED,
+        "browser_count": len(manager.sessions),
+    }
+
+
+@app.get("/api/config", dependencies=[Depends(verify_token)])
+async def get_config():
+    return {
+        "default_domain": DEFAULT_DOMAIN,
+        "browser_count": manager.default_count,
+        "tailscale_connected": TAILSCALE_CONNECTED,
+        "domains": manager.domains,
+        "macro": manager.macro,
+    }
+
+
+@app.get("/api/browsers", dependencies=[Depends(verify_token)])
+async def list_browsers():
+    return [
+        {
+            "id": s.sid,
+            "status": s.status,
+            "url": s.url,
+            "error": s.last_error,
+        }
+        for s in sorted(manager.sessions.values(), key=lambda x: x.sid)
+    ]
+
+
+@app.post("/api/browsers/{sid}/start", dependencies=[Depends(verify_token)])
+async def start_browser(sid: int):
+    await manager.start_browser(sid)
+    return {"ok": True}
+
+
+@app.post("/api/browsers/{sid}/stop", dependencies=[Depends(verify_token)])
+async def stop_browser(sid: int):
+    await manager.stop_browser(sid)
+    return {"ok": True}
+
+
+@app.post("/api/browsers/start-all", dependencies=[Depends(verify_token)])
+async def start_all():
+    for sid in range(manager.default_count):
+        await manager.start_browser(sid)
+    return {"ok": True}
+
+
+@app.post("/api/browsers/stop-all", dependencies=[Depends(verify_token)])
+async def stop_all():
+    for sid in list(manager.sessions.keys()):
+        await manager.stop_browser(sid)
+    return {"ok": True}
+
+
+@app.post("/api/browsers/{sid}/navigate", dependencies=[Depends(verify_token)])
+async def navigate(sid: int, body: NavigateRequest):
+    return await manager.navigate(sid, body.url)
+
+
+@app.post("/api/browsers/{sid}/pointer", dependencies=[Depends(verify_token)])
+async def pointer(sid: int, body: PointerRequest):
+    return await manager.pointer(sid, body.action, body.x, body.y)
+
+
+@app.get("/api/browsers/{sid}/screenshot", dependencies=[Depends(verify_token)])
+async def screenshot(sid: int):
+    png = await manager.screenshot(sid)
+    return Response(content=png, media_type="image/png")
+
+
+@app.get("/api/domains", dependencies=[Depends(verify_token)])
+async def list_domains():
+    return manager.domains
+
+
+@app.post("/api/domains", dependencies=[Depends(verify_token)])
+async def add_domain(body: DomainCreate):
+    parsed = urlparse(body.url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(400, "Invalid domain URL")
+    did = f"d{len(manager.domains) + 1}"
+    manager.domains.append(
+        {"id": did, "name": body.name, "url": body.url, "tailscale": body.tailscale}
+    )
+    return {"ok": True, "id": did}
+
+
+@app.delete("/api/domains/{did}", dependencies=[Depends(verify_token)])
+async def delete_domain(did: str):
+    if did == "default":
+        raise HTTPException(400, "Cannot delete default domain")
+    manager.domains = [d for d in manager.domains if d["id"] != did]
+    return {"ok": True}
+
+
+@app.post("/api/macro", dependencies=[Depends(verify_token)])
+async def set_macro(body: MacroConfig):
+    manager.macro = {
+        "enabled": body.enabled,
+        "source": body.source,
+        "targets": body.targets,
+    }
+    return {"ok": True}
+PY
+
+          cat > static/index.html <<'HTML'
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Control Lab</title>
+<style>
+:root {
+  --bg: #0b0f14;
+  --surface: #111820;
+  --surface-2: #16202b;
+  --border: #1e2a36;
+  --text: #e6edf3;
+  --muted: #8b9eb0;
+  --accent: #3fb950;
+  --accent-2: #58a6ff;
+  --danger: #f85149;
+  --radius: 12px;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  background: var(--bg); color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  min-height: 100vh;
+}
+header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 16px 24px; border-bottom: 1px solid var(--border);
+  background: var(--surface); position: sticky; top: 0; z-index: 100;
+}
+header h1 { font-size: 20px; font-weight: 600; letter-spacing: -0.02em; }
+header h1 span { color: var(--accent-2); }
+.badge { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+.badge.green { color: var(--accent); border-color: rgba(63,185,80,0.3); }
+.badge.red { color: var(--danger); border-color: rgba(248,81,73,0.3); }
+.btn { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 500; transition: all 0.15s; }
+.btn:hover { border-color: var(--accent-2); color: var(--accent-2); }
+.btn.primary { background: var(--accent-2); color: #0b0f14; border-color: var(--accent-2); }
+.btn.primary:hover { opacity: 0.9; }
+.btn.danger { color: var(--danger); }
+.btn.danger:hover { border-color: var(--danger); }
+.btn.small { padding: 5px 10px; font-size: 12px; }
+.btn:disabled { opacity: 0.4; cursor: not-allowed; }
+main { display: grid; grid-template-columns: 300px 1fr; gap: 20px; padding: 20px; max-width: 1600px; margin: 0 auto; }
+@media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+.panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; }
+.panel h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 12px; }
+.browser-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; }
+.browser-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; display: flex; flex-direction: column; }
+.browser-card .card-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border-bottom: 1px solid var(--border); }
+.browser-card .card-head .id { font-weight: 600; font-size: 14px; }
+.browser-card .card-head .status { font-size: 11px; padding: 3px 8px; border-radius: 999px; }
+.status.running { background: rgba(63,185,80,0.12); color: var(--accent); }
+.status.stopped { background: rgba(139,158,176,0.12); color: var(--muted); }
+.status.error { background: rgba(248,81,73,0.12); color: var(--danger); }
+.screenshot-wrap { position: relative; aspect-ratio: 16/9; background: #0d1117; overflow: hidden; }
+.screenshot-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.screenshot-wrap .overlay { position: absolute; inset: 0; cursor: crosshair; }
+.screenshot-wrap .placeholder { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 12px; }
+.card-body { padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+.url-bar { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: monospace; }
+.actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.domain-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.domain-item { display: flex; align-items: center; justify-content: space-between; padding: 6px 8px; background: var(--surface-2); border-radius: 6px; font-size: 12px; }
+.domain-item .meta { color: var(--muted); font-size: 11px; }
+input, select { background: var(--surface-2); border: 1px solid var(--border); color: var(--text); padding: 7px 10px; border-radius: 6px; font-size: 13px; width: 100%; outline: none; }
+input:focus, select:focus { border-color: var(--accent-2); }
+label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px; }
+.form-row { margin-bottom: 10px; }
+.modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,0.75); display: flex; align-items: center; justify-content: center; z-index: 1000; }
+.modal { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 24px; width: 360px; }
+.modal h2 { font-size: 16px; margin-bottom: 16px; }
+.toast { position: fixed; bottom: 20px; right: 20px; background: var(--surface-2); border: 1px solid var(--border); padding: 12px 16px; border-radius: 8px; font-size: 13px; z-index: 2000; opacity: 0; transition: opacity 0.2s; pointer-events: none; }
+.toast.show { opacity: 1; }
+.flex { display: flex; gap: 8px; align-items: center; }
+.flex-between { display: flex; align-items: center; justify-content: space-between; }
+</style>
+</head>
+<body>
+<header>
+  <div class="flex">
+    <h1>Control <span>Lab</span></h1>
+    <span id="ts-badge" class="badge">Tailscale: unknown</span>
+  </div>
+  <div class="flex">
+    <button class="btn primary small" onclick="startAll()">Start All</button>
+    <button class="btn danger small" onclick="stopAll()">Stop All</button>
+    <button class="btn small" onclick="logout()">Lock</button>
+  </div>
+</header>
+
+<main>
+  <aside>
+    <div class="panel" style="margin-bottom:16px">
+      <h2>Domain Manager</h2>
+      <div id="domain-list" class="domain-list"></div>
+      <div class="form-row">
+        <label>Name</label>
+        <input id="domain-name" placeholder="My domain">
+      </div>
+      <div class="form-row">
+        <label>URL</label>
+        <input id="domain-url" placeholder="https://example.com">
+      </div>
+      <div class="form-row flex">
+        <input type="checkbox" id="domain-tailscale" style="width:auto">
+        <label style="margin:0" for="domain-tailscale">Requires Tailscale</label>
+      </div>
+      <button class="btn small" onclick="addDomain()">Add Domain</button>
+    </div>
+
+    <div class="panel">
+      <h2>Macro System</h2>
+      <div class="form-row flex">
+        <input type="checkbox" id="macro-enabled" style="width:auto" onchange="updateMacro()">
+        <label style="margin:0" for="macro-enabled">Enable mirroring</label>
+      </div>
+      <div class="form-row">
+        <label>Source browser</label>
+        <select id="macro-source" onchange="updateMacro()"></select>
+      </div>
+      <div class="form-row">
+        <label>Targets</label>
+        <div id="macro-targets" style="max-height:160px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;"></div>
+      </div>
+      <div style="font-size:11px;color:var(--muted)">Only navigation and pointer actions are mirrored. Keyboard and form interactions are never replicated.</div>
+    </div>
+  </aside>
+
+  <section>
+    <div class="panel" style="margin-bottom:16px">
+      <div class="flex-between">
+        <div class="flex">
+          <span class="badge" id="browser-count">0 browsers</span>
+          <span class="badge" id="default-domain"></span>
+        </div>
+        <button class="btn small" onclick="refreshAll()">Refresh</button>
+      </div>
+    </div>
+    <div id="browser-grid" class="browser-grid"></div>
+  </section>
+</main>
+
+<div id="token-modal" class="modal-bg" style="display:none">
+  <div class="modal">
+    <h2>Authentication required</h2>
+    <p style="font-size:13px;color:var(--muted);margin-bottom:16px">Enter the DASHBOARD_TOKEN to access Control Lab.</p>
+    <div class="form-row">
+      <input id="token-input" type="password" placeholder="DASHBOARD_TOKEN" onkeydown="if(event.key==='Enter')saveToken()">
+    </div>
+    <button class="btn primary" style="width:100%" onclick="saveToken()">Unlock</button>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+let TOKEN = localStorage.getItem('control_lab_token') || '';
+let macroState = { enabled: false, source: null, targets: [] };
+let domains = [];
+let browsers = [];
+let refreshTimer = null;
+let moveTimers = {};
+
+function $(id) { return document.getElementById(id); }
+
+function toast(msg, isError) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.style.borderColor = isError ? 'var(--danger)' : 'var(--border)';
+  t.classList.add('show');
+  clearTimeout(t._timer);
+  t._timer = setTimeout(() => t.classList.remove('show'), 3000);
+}
+
+async function api(path, opts = {}) {
+  const headers = { 'Authorization': 'Bearer ' + TOKEN };
+  if (opts.body && typeof opts.body === 'object') {
+    headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(opts.body);
+  }
+  const res = await fetch(path, { ...opts, headers: { ...headers, ...(opts.headers || {}) } });
+  if (res.status === 401) {
+    showTokenModal();
+    throw new Error('Unauthorized');
+  }
+  if (!res.ok) {
+    const text = await res.text();
+    let detail = text;
+    try { detail = JSON.parse(text).detail || text; } catch(e) {}
+    throw new Error(detail);
+  }
+  const ct = res.headers.get('content-type') || '';
+  if (ct.includes('application/json')) return res.json();
+  return res;
+}
+
+function showTokenModal() { $('token-modal').style.display = 'flex'; $('token-input').focus(); }
+function hideTokenModal() { $('token-modal').style.display = 'none'; }
+
+function saveToken() {
+  const t = $('token-input').value.trim();
+  if (!t) return;
+  TOKEN = t;
+  localStorage.setItem('control_lab_token', t);
+  hideTokenModal();
+  boot();
+}
+
+function logout() {
+  TOKEN = '';
+  localStorage.removeItem('control_lab_token');
+  showTokenModal();
+}
+
+async function boot() {
+  if (!TOKEN) { showTokenModal(); return; }
+  try {
+    await refreshBrowsers();
+    await refreshConfig();
+    await refreshDomains();
+    if (refreshTimer) clearInterval(refreshTimer);
+    refreshTimer = setInterval(refreshBrowsers, 3000);
+  } catch(e) {
+    if (e.message !== 'Unauthorized') toast(e.message, true);
+  }
+}
+
+async function refreshConfig() {
+  const cfg = await api('/api/config');
+  $('ts-badge').textContent = 'Tailscale: ' + (cfg.tailscale_connected ? 'connected' : 'off');
+  $('ts-badge').className = 'badge ' + (cfg.tailscale_connected ? 'green' : '');
+  $('default-domain').textContent = 'Default: ' + cfg.default_domain;
+  macroState = cfg.macro;
+  $('macro-enabled').checked = !!cfg.macro.enabled;
+  const src = $('macro-source');
+  src.innerHTML = '<option value="">-- none --</option>' + browsers.map(b => `<option value="${b.id}" ${cfg.macro.source===b.id?'selected':''}>Browser ${b.id}</option>`).join('');
+  const tgt = $('macro-targets');
+  tgt.innerHTML = browsers.map(b => `<label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text)"><input type="checkbox" style="width:auto" value="${b.id}" ${cfg.macro.targets.includes(b.id)?'checked':''} onchange="updateMacro()"> Browser ${b.id}</label>`).join('');
+}
+
+async function refreshBrowsers() {
+  if (!TOKEN) return;
+  try {
+    browsers = await api('/api/browsers');
+    renderBrowsers();
+  } catch(e) {}
+}
+
+function renderBrowsers() {
+  const grid = $('browser-grid');
+  $('browser-count').textContent = browsers.length + ' browsers';
+  grid.innerHTML = browsers.map(b => `
+    <div class="browser-card" data-id="${b.id}">
+      <div class="card-head">
+        <span class="id">Browser ${b.id}</span>
+        <span class="status ${b.status}">${b.status}</span>
+      </div>
+      <div class="screenshot-wrap" id="ss-wrap-${b.id}">
+        ${b.status === 'running' ? `<img id="ss-${b.id}" alt="Browser ${b.id}">` : `<div class="placeholder">Offline</div>`}
+        ${b.status === 'running' ? `<div class="overlay" id="ov-${b.id}" onmousemove="onMove(event, ${b.id})" onclick="onClick(event, ${b.id})" onmouseleave="onLeave(${b.id})"></div>` : ''}
+      </div>
+      <div class="card-body">
+        <div class="url-bar" title="${b.url}">${b.url || 'about:blank'}</div>
+        <div class="actions">
+          ${b.status === 'running'
+            ? `<button class="btn small danger" onclick="stopBrowser(${b.id})">Stop</button>`
+            : `<button class="btn small" onclick="startBrowser(${b.id})">Start</button>`}
+          <button class="btn small" onclick="navigatePrompt(${b.id})">Navigate</button>
+        </div>
+      </div>
+    </div>
+  `).join('');
+  browsers.filter(b => b.status === 'running').forEach(b => refreshScreenshot(b.id));
+}
+
+let ssIntervals = {};
+function refreshScreenshot(id) {
+  if (ssIntervals[id]) return;
+  const update = async () => {
+    const img = document.getElementById('ss-' + id);
+    if (!img) return;
+    try {
+      const res = await fetch(`/api/browsers/${id}/screenshot`, { headers: { 'Authorization': 'Bearer ' + TOKEN } });
+      if (res.ok) {
+        const blob = await res.blob();
+        if (img.dataset.blobUrl) URL.revokeObjectURL(img.dataset.blobUrl);
+        const url = URL.createObjectURL(blob);
+        img.dataset.blobUrl = url;
+        img.src = url;
+      }
+    } catch(e) {}
+  };
+  update();
+  ssIntervals[id] = setInterval(update, 3000);
+}
+
+async function startBrowser(id) {
+  try { await api(`/api/browsers/${id}/start`, { method: 'POST' }); toast('Browser ' + id + ' started'); await refreshBrowsers(); } catch(e) { toast(e.message, true); }
+}
+async function stopBrowser(id) {
+  try { await api(`/api/browsers/${id}/stop`, { method: 'POST' }); toast('Browser ' + id + ' stopped'); if (ssIntervals[id]) { clearInterval(ssIntervals[id]); delete ssIntervals[id]; } await refreshBrowsers(); } catch(e) { toast(e.message, true); }
+}
+async function startAll() {
+  try { await api('/api/browsers/start-all', { method: 'POST' }); toast('All browsers started'); await refreshBrowsers(); } catch(e) { toast(e.message, true); }
+}
+async function stopAll() {
+  try { await api('/api/browsers/stop-all', { method: 'POST' }); toast('All browsers stopped'); Object.values(ssIntervals).forEach(clearInterval); ssIntervals = {}; await refreshBrowsers(); } catch(e) { toast(e.message, true); }
+}
+
+function navigatePrompt(id) {
+  const url = prompt('Navigate Browser ' + id + ' to:', 'https://agentcode.freesrv.com');
+  if (!url) return;
+  api(`/api/browsers/${id}/navigate`, { method: 'POST', body: { url } })
+    .then(() => { toast('Navigation sent'); refreshBrowsers(); })
+    .catch(e => toast(e.message, true));
+}
+
+function onMove(e, id) {
+  clearTimeout(moveTimers[id]);
+  moveTimers[id] = setTimeout(() => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = (e.clientX - rect.left) / rect.width * 1280;
+    const y = (e.clientY - rect.top) / rect.height * 720;
+    api(`/api/browsers/${id}/pointer`, { method: 'POST', body: { action: 'move', x, y } }).catch(()=>{});
+  }, 80);
+}
+function onClick(e, id) {
+  const rect = e.currentTarget.getBoundingClientRect();
+  const x = (e.clientX - rect.left) / rect.width * 1280;
+  const y = (e.clientY - rect.top) / rect.height * 720;
+  api(`/api/browsers/${id}/pointer`, { method: 'POST', body: { action: 'click', x, y } })
+    .then(() => toast('Click sent'))
+    .catch(e => toast(e.message, true));
+}
+function onLeave(id) { clearTimeout(moveTimers[id]); }
+
+async function refreshDomains() {
+  domains = await api('/api/domains');
+  $('domain-list').innerHTML = domains.map(d => `
+    <div class="domain-item">
+      <div>
+        <div>${d.name}</div>
+        <div class="meta">${d.url} ${d.tailscale ? '· tailscale' : ''}</div>
+      </div>
+      ${d.id !== 'default' ? `<button class="btn small danger" onclick="deleteDomain('${d.id}')">×</button>` : ''}
+    </div>
+  `).join('');
+}
+
+async function addDomain() {
+  const name = $('domain-name').value.trim();
+  const url = $('domain-url').value.trim();
+  const tailscale = $('domain-tailscale').checked;
+  if (!name || !url) { toast('Name and URL are required', true); return; }
+  try {
+    await api('/api/domains', { method: 'POST', body: { name, url, tailscale } });
+    $('domain-name').value = ''; $('domain-url').value = ''; $('domain-tailscale').checked = false;
+    toast('Domain added'); await refreshDomains();
+  } catch(e) { toast(e.message, true); }
+}
+
+async function deleteDomain(id) {
+  try { await api(`/api/domains/${id}`, { method: 'DELETE' }); toast('Domain removed'); await refreshDomains(); } catch(e) { toast(e.message, true); }
+}
+
+async function updateMacro() {
+  const enabled = $('macro-enabled').checked;
+  const source = $('macro-source').value ? parseInt($('macro-source').value) : null;
+  const targets = Array.from($('macro-targets').querySelectorAll('input:checked')).map(i => parseInt(i.value));
+  try {
+    await api('/api/macro', { method: 'POST', body: { enabled, source, targets } });
+    macroState = { enabled, source, targets };
+    toast('Macro updated');
+  } catch(e) { toast(e.message, true); }
+}
+
+async function refreshAll() {
+  await refreshConfig();
+  await refreshBrowsers();
+  await refreshDomains();
+}
+
+if (TOKEN) boot(); else showTokenModal();
+</script>
+</body>
+</html>
+HTML
+
+      - name: Launch Control Lab and Cloudflare Tunnel
+        env:
+          TAILSCALE_CONNECTED: ${{ steps.ts_flag.outputs.connected }}
+          BROWSER_COUNT: "10"
+          DEFAULT_DOMAIN: "https://agentcode.freesrv.com"
+        run: |
+          set -euo pipefail
+
+          cleanup() {
+            echo "Cleaning up processes..."
+            if [ -n "${CLOUDFLARED_PID:-}" ]; then kill "$CLOUDFLARED_PID" 2>/dev/null || true; fi
+            if [ -n "${UVICORN_PID:-}" ]; then kill "$UVICORN_PID" 2>/dev/null || true; fi
+            if [ -n "${CLOUDFLARED_PID:-}" ]; then wait "$CLOUDFLARED_PID" 2>/dev/null || true; fi
+            if [ -n "${UVICORN_PID:-}" ]; then wait "$UVICORN_PID" 2>/dev/null || true; fi
+          }
+          trap cleanup EXIT INT TERM
+
+          uvicorn app:app --host 0.0.0.0 --port 8000 --log-level info > /tmp/uvicorn.log 2>&1 &
+          UVICORN_PID=$!
+
+          echo "Waiting for application health..."
+          READY=0
+          for i in $(seq 1 60); do
+            if curl -sf http://localhost:8000/api/health > /dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            if ! kill -0 "$UVICORN_PID" 2>/dev/null; then
+              echo "::error::Uvicorn died during startup"
+              cat /tmp/uvicorn.log
+              exit 1
+            fi
+            sleep 2
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "::error::Application failed to become healthy"
+            cat /tmp/uvicorn.log
+            exit 1
+          fi
+          echo "Application is healthy."
+
+          cloudflared tunnel --url http://localhost:8000 --no-autoupdate > /tmp/cloudflared.log 2>&1 &
+          CLOUDFLARED_PID=$!
+
+          URL=""
+          for i in $(seq 1 60); do
+            URL=$(sed -e 's/\x1b\[[0-9;]*[a-zA-Z]//g' /tmp/cloudflared.log | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | head -1 || true)
+            if [ -n "$URL" ]; then break; fi
+            if ! kill -0 "$CLOUDFLARED_PID" 2>/dev/null; then
+              echo "::error::cloudflared died before producing a URL"
+              cat /tmp/cloudflared.log
+              exit 1
+            fi
+            sleep 2
+          done
+
+          if [ -z "$URL" ]; then
+            echo "::error::Failed to extract a trycloudflare.com URL"
+            cat /tmp/cloudflared.log
+            exit 1
+          fi
+
+          echo "::notice::Control Lab public URL: $URL"
+          echo "### Control Lab" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Public URL:** $URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "Authenticate with the \`DASHBOARD_TOKEN\` secret." >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Tunnel is up. Keeping processes alive..."
+          while true; do
+            if ! kill -0 "$UVICORN_PID" 2>/dev/null; then
+              echo "::error::Uvicorn died unexpectedly"
+              cat /tmp/uvicorn.log
+              exit 1
+            fi
+            if ! kill -0 "$CLOUDFLARED_PID" 2>/dev/null; then
+              echo "::error::cloudflared died unexpectedly"
+              cat /tmp/cloudflared.log
+              exit 1
+            fi
+            sleep 30
+          done
