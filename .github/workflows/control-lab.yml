@@ -1,4 +1,4 @@
-name: Control Lab
+name: Contro
 
 on:
   workflow_dispatch:
