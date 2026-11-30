@@ -1,4 +1,4 @@
-Name: Control Lab Session
+name: Control Lab Session
 
 on:
   workflow_dispatch:
