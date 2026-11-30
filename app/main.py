@@ -14,7 +14,6 @@ from .browser_manager import BrowserManager
 from .config import AppConfig, BrowserSpec, Site, load_config, save_config
 
 ROOT = Path(__file__).resolve().parents[1]
-DASHBOARD_TOKEN = os.getenv("DASHBOARD_TOKEN", "")
 
 
 class NavigateRequest(BaseModel):
@@ -63,12 +62,13 @@ app.mount("/static", StaticFiles(directory=ROOT / "app" / "static"), name="stati
 
 
 async def authenticate(authorization: str | None = Header(default=None)) -> None:
+    token = os.getenv("DASHBOARD_TOKEN", "")
     # Local development can omit the token. Production deployments must set DASHBOARD_TOKEN.
-    if not DASHBOARD_TOKEN:
+    if not token:
         if os.getenv("CONTROL_LAB_ALLOW_INSECURE", "0") == "1":
             return
         raise HTTPException(503, "Set DASHBOARD_TOKEN before exposing the dashboard")
-    expected = f"Bearer {DASHBOARD_TOKEN}"
+    expected = f"Bearer {token}"
     if not authorization or not secrets.compare_digest(authorization, expected):
         raise HTTPException(401, "Authentication required")
 
