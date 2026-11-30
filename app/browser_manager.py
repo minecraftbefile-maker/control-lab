@@ -90,6 +90,7 @@ class BrowserManager:
                 await state.browser.close()
             state.browser = state.context = state.page = None
             state.status = "stopped"
+            state.last_error = None
 
     def register_browser(self, spec: BrowserSpec) -> None:
         if spec.id in self.states:
