@@ -1,0 +1,109 @@
+name: Control Lab Session
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: control-lab-session
+  cancel-in-progress: true
+
+jobs:
+  control-lab:
+    name: Run Control Lab (up to 6 hours)
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      DASHBOARD_TOKEN: ${{ secrets.DASHBOARD_TOKEN }}
+      CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+      TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+      TAILSCALE_EXIT_NODE: ${{ secrets.TAILSCALE_EXIT_NODE }}
+      TAILSCALE_SOCKS5_PROXY: socks5://127.0.0.1:1055
+      CONTROL_LAB_HOST: 127.0.0.1
+      CONTROL_LAB_PORT: 8000
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate required secrets and routing configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$DASHBOARD_TOKEN" ]]; then
+            echo "Missing repository secret: DASHBOARD_TOKEN" >&2
+            exit 1
+          fi
+          if [[ -z "$CLOUDFLARE_TUNNEL_TOKEN" ]]; then
+            echo "Missing repository secret: CLOUDFLARE_TUNNEL_TOKEN" >&2
+            exit 1
+          fi
+          python - <<'PY'
+          import json, os, sys
+          with open('config/sites.json', encoding='utf-8') as f:
+              config = json.load(f)
+          needs_tailscale = any(site.get('enabled', True) and site.get('tailscale', False)
+                                for site in config.get('sites', []))
+          if needs_tailscale and not os.environ.get('TAILSCALE_AUTHKEY'):
+              sys.exit('A site has tailscale=true, but TAILSCALE_AUTHKEY is missing.')
+          if needs_tailscale and not os.environ.get('TAILSCALE_EXIT_NODE'):
+              sys.exit('A site has tailscale=true, but TAILSCALE_EXIT_NODE is missing.')
+          PY
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install Control Lab and Chromium
+        run: |
+          python -m pip install --upgrade pip
+          pip install .
+          playwright install --with-deps chromium
+
+      - name: Start Tailscale userspace SOCKS5 (only when configured)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$TAILSCALE_AUTHKEY" ]]; then
+            echo "Tailscale is not configured; continuing with direct networking for all sites."
+            exit 0
+          fi
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo tailscaled \
+            --tun=userspace-networking \
+            --socks5-server=127.0.0.1:1055 \
+            --state=/tmp/control-lab-tailscale.state \
+            > /tmp/control-lab-tailscaled.log 2>&1 &
+          for attempt in $(seq 1 30); do
+            if sudo tailscale status >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          sudo tailscale up \
+            --authkey="$TAILSCALE_AUTHKEY" \
+            --exit-node="$TAILSCALE_EXIT_NODE" \
+            --accept-dns=false
+          sudo tailscale status
+
+      - name: Install and start Cloudflare Tunnel
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+            -o /tmp/cloudflared
+          sudo install -m 0755 /tmp/cloudflared /usr/local/bin/cloudflared
+          nohup cloudflared tunnel --no-autoupdate run --token "$CLOUDFLARE_TUNNEL_TOKEN" \
+            > /tmp/control-lab-cloudflared.log 2>&1 < /dev/null &
+          echo $! > /tmp/control-lab-cloudflared.pid
+          sleep 3
+          if ! kill -0 "$(cat /tmp/control-lab-cloudflared.pid)" 2>/dev/null; then
+            cat /tmp/control-lab-cloudflared.log
+            exit 1
+          fi
+
+      - name: Start Control Lab
+        run: uvicorn app.main:app --host 127.0.0.1 --port 8000

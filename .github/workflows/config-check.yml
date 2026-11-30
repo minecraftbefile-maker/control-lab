@@ -1,0 +1,29 @@
+name: Browser configuration check
+on:
+  workflow_dispatch:
+    inputs:
+      browser_count:
+        description: Number of browser cards to configure (1-50)
+        required: true
+        default: '10'
+      site_id:
+        description: Configured site ID
+        required: true
+        default: 'agent-code'
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Generate browser configuration
+        run: python scripts/generate_browsers.py '${{ inputs.browser_count }}' --site '${{ inputs.site_id }}'
+      - name: Validate generated JSON
+        run: python -m json.tool config/sites.json >/dev/null
+      - name: Upload generated configuration
+        uses: actions/upload-artifact@v4
+        with:
+          name: control-lab-browser-config
+          path: config/sites.json
