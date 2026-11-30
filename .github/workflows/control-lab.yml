@@ -75,7 +75,7 @@ jobs:
             --socks5-server=127.0.0.1:1055 \
             --state=/tmp/control-lab-tailscale.state \
             > /tmp/control-lab-tailscaled.log 2>&1 < /dev/null &
-          for attempt in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             if sudo tailscale status >/dev/null 2>&1; then
               break
             fi
@@ -104,22 +104,61 @@ jobs:
           set -euo pipefail
           nohup uvicorn app.main:app --host 127.0.0.1 --port 8000 \
             > /tmp/control-lab.log 2>&1 < /dev/null &
-          echo $! > /tmp/control-lab.pid
-          for attempt in $(seq 1 60); do
+          UVICORN_PID=$!
+          echo "$UVICORN_PID" > /tmp/control-lab.pid
+          for _ in $(seq 1 60); do
+            if ! kill -0 "$UVICORN_PID" 2>/dev/null; then
+              echo "uvicorn exited early (PID $UVICORN_PID)." >&2
+              cat /tmp/control-lab.log >&2 || true
+              exit 1
+            fi
             if curl --fail --silent http://127.0.0.1:8000/api/health >/dev/null; then
               echo "Control Lab is ready on port 8000."
               exit 0
             fi
             sleep 2
           done
-          cat /tmp/control-lab.log
-          echo "Control Lab did not become ready." >&2
+          echo "Control Lab did not become ready within timeout." >&2
+          cat /tmp/control-lab.log >&2 || true
           exit 1
 
       - name: Start temporary random Cloudflare Quick Tunnel
         shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
+          LOG=/tmp/control-lab-cloudflared.log
           echo "Starting Cloudflare Quick Tunnel to http://127.0.0.1:8000 ..."
-          cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8000 2>&1 | tee /tmp/control-lab-cloudflared.log | grep --line-buffered -E "trycloudflare\.com|Registered tunnel connection|ERR|failed" || true
-          cat /tmp/control-lab-cloudflared.log
+
+          cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8000 \
+            > "$LOG" 2>&1 &
+          CLOUDFLARED_PID=$!
+
+          URL=""
+          for _ in $(seq 1 60); do
+            if ! kill -0 "$CLOUDFLARED_PID" 2>/dev/null; then
+              echo "cloudflared exited before publishing a URL" >&2
+              cat "$LOG" >&2 || true
+              exit 1
+            fi
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$LOG" | head -n1 || true)
+            if [[ -n "$URL" ]]; then
+              break
+            fi
+            sleep 2
+          done
+
+          if [[ -z "$URL" ]]; then
+            echo "Timed out waiting for Cloudflare Quick Tunnel URL" >&2
+            cat "$LOG" >&2 || true
+            exit 1
+          fi
+
+          echo "Cloudflare Quick Tunnel URL: $URL"
+          {
+            echo "## Control Lab session is up"
+            echo ""
+            echo "Public URL: <$URL>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Block here so the tunnel stays up until the job timeout
+          wait "$CLOUDFLARED_PID"
