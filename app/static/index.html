@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Control Lab</title><link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><div class="mark">CL</div><div><strong>CONTROL LAB</strong><small>Private browser workspace</small></div></div>
+    <div class="top-actions"><span id="connection" class="pill">Connecting…</span><button id="startAll" class="primary">Start all</button></div>
+  </header>
+  <main>
+    <section class="hero">
+      <div><p class="eyebrow">WORKSPACE OVERVIEW</p><h1>Browser environments</h1><p class="muted">Manage independent browser sessions and test your configured sites.</p></div>
+      <div class="stats"><div><b id="totalCount">0</b><span>Configured</span></div><div><b id="onlineCount">0</b><span>Online</span></div><div><b id="siteCount">0</b><span>Sites</span></div></div>
+    </section>
+    <section class="toolbar"><div><h2>Environments</h2><p class="muted">Select a card to open its browser workspace.</p></div><button id="addBrowser">＋ Add browser</button></section>
+    <section id="browserGrid" class="grid"></section>
+    <section class="panel macro-panel">
+      <div class="panel-heading"><div><p class="eyebrow">INTERACTION AUTOMATION</p><h2>Macro system</h2><p class="muted">Mirror navigation and pointer clicks from one selected test browser to other selected test browsers.</p></div><label class="switch"><input id="macroEnabled" type="checkbox"><span></span></label></div>
+      <div class="macro-controls"><label>Source browser<select id="macroSource"></select></label><label>Target browsers<select id="macroTargets" multiple size="4"></select></label><button id="saveMacro" class="primary">Apply macro settings</button><span id="macroStatus" class="muted">Disabled</span></div>
+      <p class="hint">Macro mirroring is intended for repeatable UI testing on your configured site. It mirrors navigation and clicks; it does not copy typed secrets or automatically submit forms.</p>
+    </section>
+    <section class="panel domains-panel">
+      <div class="panel-heading"><div><p class="eyebrow">TARGET CONFIGURATION</p><h2>Domain manager</h2><p class="muted">Choose the network path independently for each configured domain.</p></div><button id="addSite">＋ Add domain</button></div>
+      <div id="siteList" class="site-list"></div>
+    </section>
+  </main>
+  <dialog id="browserDialog" class="dialog wide"><form method="dialog"><button class="close" aria-label="Close">×</button></form><div id="browserWorkspace"></div></dialog>
+  <dialog id="siteDialog" class="dialog"><form id="siteForm"><button type="button" class="close" data-close="siteDialog">×</button><h2>Add domain</h2><label>Domain ID<input name="id" required placeholder="my-site"></label><label>Display name<input name="name" required placeholder="My test site"></label><label>URL<input name="url" type="url" required placeholder="https://example.com"></label><label class="check"><input name="tailscale" type="checkbox"> Route this site's browser through Tailscale SOCKS5</label><button class="primary" type="submit">Save domain</button></form></dialog>
+  <dialog id="browserAddDialog" class="dialog"><form id="browserForm"><button type="button" class="close" data-close="browserAddDialog">×</button><h2>Add browser</h2><label>Browser ID<input name="id" required placeholder="browser-04"></label><label>Display name<input name="name" required placeholder="Browser 04"></label><label>Domain<select name="site_id" id="browserSite" required></select></label><button class="primary" type="submit">Create browser</button></form></dialog>
+  <div id="toast" class="toast"></div>
+  <script src="/static/app.js"></script>
+</body></html>

@@ -1,0 +1,79 @@
+{
+  "settings": {
+    "max_browsers": 10,
+    "default_timeout_ms": 20000,
+    "headless": true,
+    "default_site_id": "agent-code"
+  },
+  "sites": [
+    {
+      "id": "agent-code",
+      "name": "Agent Code",
+      "url": "https://agentcode.freesrv.com",
+      "tailscale": false,
+      "enabled": true
+    }
+  ],
+  "browsers": [
+    {
+      "id": "browser-01",
+      "name": "Browser 01",
+      "site_id": "agent-code",
+      "enabled": true
+    },
+    {
+      "id": "browser-02",
+      "name": "Browser 02",
+      "site_id": "agent-code",
+      "enabled": true
+    },
+    {
+      "id": "browser-03",
+      "name": "Browser 03",
+      "site_id": "agent-code",
+      "enabled": true
+    },
+    {
+      "id": "browser-04",
+      "name": "Browser 04",
+      "site_id": "agent-code",
+      "enabled": true
+    },
+    {
+      "id": "browser-05",
+      "name": "Browser 05",
+      "site_id": "agent-code",
+      "enabled": true
+    },
+    {
+      "id": "browser-06",
+      "name": "Browser 06",
+      "site_id": "agent-code",
+      "enabled": true
+    },
+    {
+      "id": "browser-07",
+      "name": "Browser 07",
+      "site_id": "agent-code",
+      "enabled": true
+    },
+    {
+      "id": "browser-08",
+      "name": "Browser 08",
+      "site_id": "agent-code",
+      "enabled": true
+    },
+    {
+      "id": "browser-09",
+      "name": "Browser 09",
+      "site_id": "agent-code",
+      "enabled": true
+    },
+    {
+      "id": "browser-10",
+      "name": "Browser 10",
+      "site_id": "agent-code",
+      "enabled": true
+    }
+  ]
+}
